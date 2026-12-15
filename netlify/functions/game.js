@@ -57,6 +57,10 @@ async function loadState(store) {
   delete state.extrasFechados;
   for (const p of PLAYERS) state.registry[p.id] ??= { id: p.id, name: p.name, team: p.team };
   for (const p of state.schedule.players) state.registry[p.id] = { id: p.id, name: p.name, team: p.team };
+  // Elenco da liga: guardado na temporada regular, usado para manter todos no app durante os playoffs
+  if (!state.liga && state.schedule.players.length >= 14) state.liga = elencoDe(state.schedule.players);
+  completarElenco(state, state.schedule);
+  state.historico ??= {};
   ensureWallets(state, state.schedule.players, state.week);
   calcDestaques(state);
   return state;
@@ -64,9 +68,36 @@ async function loadState(store) {
 
 // ---------- Futuras ----------
 // Probabilidades calculadas uma vez por semana (recalculadas no FECHAR SEMANA ou pelo botão do Admin)
+// Semana de playoff: depois da W14 da NFL
+const ehPlayoff = (state, w) => nflDe(state, w) > TOTAL_SEASON_WEEKS;
+const elencoDe = (players) => players.map((p) => ({ id: p.id, name: p.name, team: p.team, projection: p.projection ?? 0 }));
+// Nos playoffs, quem não joga continua no app (folga): entra na lista de jogadores sem confronto
+function completarElenco(state, sched) {
+  if (!state.liga || !ehPlayoff(state, sched.week)) return sched;
+  for (const p of state.liga) {
+    if (!sched.players.some((x) => x.id === p.id)) sched.players.push({ ...p, folga: true });
+  }
+  return sched;
+}
+const jogando = (state) => new Set(state.schedule.fixtures.flatMap((f) => [f.a, f.b]));
+
+// Vencedor de um jogo do mata-mata que já tem placar (W15 = rodada 1, W16 = 2, W17 = 3)
+function conhecidoPlayoff(state) {
+  const mapa = {};
+  for (let r = 1; r <= 3; r++) mapa[r] = Object.values(state.results[semanaInterna(state, `W${TOTAL_SEASON_WEEKS + r}`)] ?? {});
+  return (rodada, a, b) => {
+    const r = mapa[rodada]?.find((x) => (x.aId === a && x.bId === b) || (x.aId === b && x.bId === a));
+    return r ? (r.winner === "A" ? r.aId : r.bId) : null;
+  };
+}
+// Chave do cálculo: muda quando a semana vira ou quando sai placar do mata-mata
+const chaveFuturas = (state) =>
+  state.week + "|" + [1, 2, 3].map((r) => Object.keys(state.results[semanaInterna(state, `W${TOTAL_SEASON_WEEKS + r}`)] ?? {}).length).join(",");
+
 function futurasProbs(state) {
   const c = state.futuras.calc;
-  if (c && c.week === state.week) return c.probs;
+  const chave = chaveFuturas(state);
+  if (c && c.week === chave) return c.probs;
   const cfg = configDe(state);
   const rows = standingsView(state, cfg.sigmaTime);
   const atual = nflDe(state, state.week);
@@ -80,18 +111,77 @@ function futurasProbs(state) {
       semanas.push(q ? q.fixtures.map((f) => [f.a, f.b]) : null);
     }
   }
-  const probs = calcFuturas(rows, semanas, cfg.sigmaTime);
-  state.futuras.calc = { week: state.week, probs };
+  const probs = calcFuturas(rows, semanas, cfg.sigmaTime, conhecidoPlayoff(state));
+  state.futuras.calc = { week: chave, probs };
   return probs;
 }
 
 // Mercado fechado: suspenso pelo admin, CONGELAR TODOS, ou já decidido
+// Valor do "Cancelar aposta" de uma aposta das Futuras
+function valorCashout(stake, oddAposta, oddAtual) {
+  return Math.max(0, Math.min(Math.floor(stake * oddAposta), Math.floor(((stake * oddAposta) / oddAtual) * 0.95)));
+}
+function cashoutDe(state, h) {
+  const fechado = futuraFechada(state, h.market);
+  if (fechado) return { erro: `Cancelamento indisponível: ${fechado}` };
+  const t = futurasView(state).mercados[h.market].times.find((x) => x.id === h.target);
+  if (!t || !t.odd) return { erro: "Cancelamento indisponível: time sem odd no momento" };
+  return { valor: valorCashout(h.stake, h.odd, t.odd), oddAtual: t.odd };
+}
+
+// Chave do mata-mata (6 times, 1º e 2º de folga na W15; sem reclassificação)
+function chaveDe(state) {
+  const rows = standingsView(state, configDe(state).sigmaTime);
+  if (!temporadaRegularCompleta(rows)) return null;
+  const s = rows.slice(0, PLAYOFF_SPOTS).map((r) => r.id);
+  const k = conhecidoPlayoff(state);
+  const v36 = k(1, s[2], s[5]);
+  const v45 = k(1, s[3], s[4]);
+  const f1 = v45 ? k(2, s[0], v45) : null;
+  const f2 = v36 ? k(2, s[1], v36) : null;
+  const c = f1 && f2 ? k(3, f1, f2) : null;
+  return {
+    seeds: s,
+    jogos: [
+      { rodada: 1, a: s[2], b: s[5], v: v36 },
+      { rodada: 1, a: s[3], b: s[4], v: v45 },
+      { rodada: 2, a: s[0], b: v45, v: f1 },
+      { rodada: 2, a: s[1], b: v36, v: f2 },
+      { rodada: 3, a: f1, b: f2, v: c },
+    ],
+    campeao: c,
+  };
+}
+function playoffView(state) {
+  const ativo = ehPlayoff(state, state.week);
+  const ch = ativo || state.futuras?.campeao ? chaveDe(state) : null;
+  const joga = jogando(state);
+  return {
+    ativo,
+    folga: ativo ? state.schedule.players.filter((p) => !joga.has(p.id)).map((p) => p.id) : [],
+    chave: ch ? { seeds: ch.seeds, jogos: ch.jogos } : null,
+  };
+}
+// Todas as semanas: resultados do app + semanas antigas lançadas pelo admin
+function historiaView(state) {
+  const ate = Math.max(nflDe(state, state.week), ...Object.keys(state.historico ?? {}).map(Number));
+  const semanas = [];
+  for (let n = 1; n <= ate; n++) {
+    const w = semanaInterna(state, `W${n}`);
+    const res = Object.values(state.results[w] ?? {});
+    const jogos = res.length
+      ? res.map((r) => ({ aId: r.aId, bId: r.bId, ta: teamOf(state, r.aId), tb: teamOf(state, r.bId), a: r.a, b: r.b }))
+      : state.historico?.[n]?.jogos ?? [];
+    semanas.push({ nfl: n, playoff: n > TOTAL_SEASON_WEEKS, app: res.length > 0, jogos });
+  }
+  return semanas;
+}
+
 function futuraFechada(state, m) {
   if (state.futuras.suspensos[m]) return "Suspenso pelo admin";
   if (state.frozen === state.week) return "Fechado: rodada congelada";
   if (m === "fc") {
     if (state.futuras.campeao) return "Campeão já definido";
-    if (nflDe(state, state.week) > TOTAL_SEASON_WEEKS + 1) return "Fechado: mata-mata em andamento";
   } else if (temporadaRegularCompleta(standingsView(state, configDe(state).sigmaTime))) {
     return "Temporada regular encerrada";
   }
@@ -127,6 +217,11 @@ function settleFuturas(state) {
   const regular = temporadaRegularCompleta(rows);
   const playoff = new Set(rows.slice(0, PLAYOFF_SPOTS).map((r) => r.id));
   const lanterna = rows[rows.length - 1]?.id;
+  // Campeão automático quando sai o placar da final
+  if (!state.futuras.campeao && regular) {
+    const ch = chaveDe(state);
+    if (ch?.campeao) state.futuras.campeao = ch.campeao;
+  }
   const campeao = state.futuras.campeao;
   for (const id of Object.keys(state.wallets)) {
     let w = state.wallets[id];
@@ -195,8 +290,10 @@ const totalOf = (state, pid) => {
 // Melhor e Odireston da rodada: odd manual do admin, se houver; senão, pela simulação das projeções
 function rodadaOf(state) {
   const cfg = configDe(state);
-  const ch = chancesRodada(state.schedule.players, cfg.sigmaTime);
-  return state.schedule.players.map((p) => {
+  const joga = jogando(state);
+  const quem = state.schedule.players.filter((p) => joga.has(p.id));
+  const ch = chancesRodada(quem, cfg.sigmaTime);
+  return quem.map((p) => {
     const autoM = oddRodada(ch[p.id].melhor, cfg);
     const autoP = oddRodada(ch[p.id].pior, cfg);
     const mM = state.odds.melhor[p.id];
@@ -217,7 +314,7 @@ function rodadaOf(state) {
 const RODADA = ["mb", "mp"];
 const NOME_RODADA = { mb: "Melhor da rodada", mp: "Odireston da rodada" };
 // Melhor/Odireston fecham com CONGELAR TODOS ou com o botão próprio
-const rodadaBloqueada = (state) => state.frozen === state.week || state.rodadaFechada === state.week;
+const rodadaBloqueada = (state) => state.frozen === state.week || state.rodadaFechada === state.week || !!state.rodadaDesligada;
 // Vitória de um jogo: congelado sozinho ou por CONGELAR TODOS
 const fixtureBloqueado = (state, fid) => state.frozen === state.week || state.congelados.fids.includes(fid);
 // Handicap e total de um jogo: fecham junto com a vitória ou sozinhos
@@ -271,7 +368,9 @@ function buildLeg(state, item) {
     return { market: item.market, target: item.target, side: item.market, odd: t.odd, futura: true, match: `Futuras · ${NOME_FUT[item.market]}`, pick };
   }
   if (RODADA.includes(item.market)) {
+    if (state.rodadaDesligada) throw new Error(`${NOME_RODADA[item.market]} desligado nos playoffs`);
     if (rodadaBloqueada(state)) throw new Error(`${NOME_RODADA[item.market]} fechado pelo admin`);
+    if (!jogando(state).has(item.target)) throw new Error("Este time está de folga");
     const alvo = state.schedule.players.find((p) => p.id === item.target);
     if (!alvo) throw new Error("Time inválido");
     const r = rodadaOf(state).find((x) => x.id === alvo.id);
@@ -517,6 +616,7 @@ function view(state) {
       team: p.team,
       emote: emoteOf(state, p.id),
       projection: p.projection,
+      folga: !!p.folga,
       balance: state.wallets[p.id].balance,
       history: state.wallets[p.id].history,
     })),
@@ -546,7 +646,11 @@ function view(state) {
       };
     }),
     rodada: { bloqueada: rodadaBloqueada(state), times: rodadaOf(state) },
-    destaques: state.destaques?.melhor
+    rodadaDesligada: !!state.rodadaDesligada,
+    playoff: playoffView(state),
+    historia: historiaView(state),
+    trilha: state.trilha ?? null,
+    destaques: state.destaques?.melhor && !state.rodadaDesligada
       ? { week: state.destaques.week, semana: rotuloSemana(state, state.destaques.week), melhor: state.destaques.melhor,
           pior: state.destaques.pior, ptsMelhor: state.destaques.ptsMelhor, ptsPior: state.destaques.ptsPior }
       : null,
@@ -611,6 +715,28 @@ export default async (req) => {
   const store = getStore({ name: "tcfc", consistency: "strong" });
   const state = await loadState(store);
 
+  const url = new URL(req.url);
+  // Trilha sonora: GET ?trilha=versão devolve o MP3; POST ?action=trilha (corpo = arquivo) envia um novo
+  if (req.method === "GET" && url.searchParams.has("trilha")) {
+    const buf = state.trilha ? await store.get("trilha", { type: "arrayBuffer" }) : null;
+    if (!buf) return new Response("Sem trilha", { status: 404 });
+    return new Response(buf, {
+      headers: { "Content-Type": state.trilha.tipo || "audio/mpeg", "Cache-Control": "public, max-age=31536000, immutable" },
+    });
+  }
+  if (req.method === "POST" && url.searchParams.get("action") === "trilha") {
+    const senha = req.headers.get("x-admin-password");
+    if (!process.env.ADMIN_PASSWORD || senha !== process.env.ADMIN_PASSWORD) return json({ error: "Senha de admin inválida" }, 403);
+    const buf = await req.arrayBuffer();
+    if (!buf.byteLength) return json({ error: "Arquivo vazio" }, 400);
+    if (buf.byteLength > 4.5 * 1024 * 1024) return json({ error: "Arquivo grande demais (máximo 4,5 MB). Use um MP3 mais curto ou de menor qualidade." }, 413);
+    await store.set("trilha", buf);
+    const nome = decodeURIComponent(req.headers.get("x-nome") ?? "Trilha").replace(/\.[a-z0-9]+$/i, "").slice(0, 60) || "Trilha";
+    state.trilha = { versao: Date.now().toString(36), nome, tipo: req.headers.get("content-type") || "audio/mpeg" };
+    await save(store, state);
+    return json(view(state));
+  }
+
   if (req.method === "GET") {
     await save(store, state);
     return json(view(state));
@@ -635,6 +761,8 @@ export default async (req) => {
       if (body.target === "current") {
         const parsed = parseSchedule(body.text ?? "", state.week, state.registry);
         for (const p of parsed.players) state.registry[p.id] = { id: p.id, name: p.name, team: p.team };
+        if (!ehPlayoff(state, state.week) && parsed.players.length >= 14) state.liga = elencoDe(parsed.players);
+        completarElenco(state, parsed);
         ensureWallets(state, parsed.players, state.week);
         state.schedule = parsed;
       } else {
@@ -659,7 +787,7 @@ export default async (req) => {
           if (x.nfl <= atual) throw new Error(`W${x.nfl}: a fila só aceita semanas depois da atual (W${atual})`);
           const semana = weekFromIdx(weekIdx(state.week) + x.nfl - atual);
           try {
-            return { nfl: x.nfl, ...parseSchedule(x.linhas.join("\n"), semana, state.registry) };
+            return { nfl: x.nfl, ...completarElenco(state, parseSchedule(x.linhas.join("\n"), semana, state.registry)) };
           } catch (err) {
             throw new Error(`W${x.nfl}: ${err.message}`);
           }
@@ -759,6 +887,53 @@ export default async (req) => {
     return json(view(state));
   }
 
+  // Liga/desliga tudo de Melhor da rodada / Odireston (mercados, coroa/troféu e destaque). Fica até religar.
+  if (body.action === "desligarRodada") {
+    if (!isAdmin) return json({ error: "Senha de admin inválida" }, 403);
+    state.rodadaDesligada = !state.rodadaDesligada;
+    await save(store, state);
+    return json(view(state));
+  }
+
+  // League History: lança uma semana antiga (só para consulta, não mexe na tabela nem em apostas)
+  // Texto no formato dos confrontos, com os PONTOS FEITOS no lugar da projeção. Texto vazio apaga a semana.
+  if (body.action === "historicoSemana") {
+    if (!isAdmin) return json({ error: "Senha de admin inválida" }, 403);
+    const n = Number(String(body.nfl ?? "").replace(/\D/g, ""));
+    if (!Number.isInteger(n) || n < 1 || n > TOTAL_SEASON_WEEKS + 3) return json({ error: "Semana inválida" }, 400);
+    const w = semanaInterna(state, `W${n}`);
+    if (Object.keys(state.results[w] ?? {}).length) {
+      return json({ error: `W${n} já tem resultados lançados pelo app. Use o bloco Resultados.` }, 400);
+    }
+    const texto = String(body.text ?? "").trim();
+    if (!texto) {
+      delete state.historico[n];
+    } else {
+      let parsed;
+      try {
+        parsed = parseSchedule(texto, w, state.registry);
+      } catch (err) {
+        return json({ error: err.message.replace("Projeção inválida", "Pontos inválidos") }, 400);
+      }
+      const pt = Object.fromEntries(parsed.players.map((p) => [p.id, p]));
+      state.historico[n] = {
+        jogos: parsed.fixtures.map((f) => ({ aId: f.a, bId: f.b, ta: pt[f.a].team, tb: pt[f.b].team, a: pt[f.a].projection, b: pt[f.b].projection })),
+      };
+      for (const p of parsed.players) state.registry[p.id] ??= { id: p.id, name: p.name, team: p.team };
+    }
+    await save(store, state);
+    return json(view(state));
+  }
+
+  // Trilha sonora: remover (o envio do MP3 é feito em outra rota, por ser arquivo)
+  if (body.action === "trilhaRemover") {
+    if (!isAdmin) return json({ error: "Senha de admin inválida" }, 403);
+    state.trilha = null;
+    await store.delete("trilha");
+    await save(store, state);
+    return json(view(state));
+  }
+
   if (body.action === "fecharRodada") {
     if (!isAdmin) return json({ error: "Senha de admin inválida" }, 403);
     state.rodadaFechada = state.rodadaFechada === state.week ? null : state.week;
@@ -800,7 +975,8 @@ export default async (req) => {
     const velha = state.week;
     const nova = nextWeekId(velha);
     // Destaques da semana que fecha (entregues quando todos os placares estiverem lançados)
-    state.destaques = { week: velha, nJogos: state.schedule.fixtures.length };
+    // (com Melhor/Odireston desligado, não há destaque)
+    state.destaques = state.rodadaDesligada ? null : { week: velha, nJogos: state.schedule.fixtures.length };
     // Futuras: odds manuais zeradas e recalculadas na nova semana
     state.futuras.manual = { fc: {}, fps: {}, fpn: {}, fl: {} };
     delete state.futuras.calc;
@@ -836,6 +1012,9 @@ export default async (req) => {
     } else {
       state.schedule = { ...state.schedule, week: nova };
     }
+    state.schedule.players = state.schedule.players.filter((p) => !p.folga);
+    completarElenco(state, state.schedule);
+    ensureWallets(state, state.schedule.players, nova);
     state.pending = null;
     await save(store, state);
     return json({ ...view(state), bonus, trocouConfrontos: !!daVez });
@@ -994,6 +1173,21 @@ export default async (req) => {
   const auth = authPlayer(state, body.user, body.pin);
   if (auth.error) return json({ error: auth.error }, 401);
 
+  // Cancelar aposta (cash out) das Futuras: devolve stake × (odd da aposta ÷ odd atual) × 0,95, nunca acima do retorno cheio
+  if (body.action === "cashout") {
+    const w = state.wallets[body.user];
+    const i = Number(body.index);
+    const h = w.history[i];
+    if (!h || h.type !== "bet" || h.status !== "open" || !FUT.includes(h.market)) return json({ error: "Aposta não encontrada ou já encerrada" }, 400);
+    const c = cashoutDe(state, h);
+    if (c.erro) return json({ error: c.erro }, 400);
+    if (body.valor != null && Number(body.valor) !== c.valor) return json({ error: `O valor mudou para ${c.valor} GC. Confira e tente de novo.` }, 409);
+    w.history[i] = { ...h, status: "cashout", payout: c.valor, oddSaida: c.oddAtual };
+    w.balance += c.valor;
+    await save(store, state);
+    return json(view(state));
+  }
+
   if (body.action === "emote") {
     const text = String(body.emote ?? "").trim();
     const graphemes = [...new Intl.Segmenter().segment(text)];
@@ -1011,8 +1205,9 @@ export default async (req) => {
     const modo = body.modo === "barra" ? "barra" : "odd2";
     const v = Number(body.valor);
     const bal = state.wallets[u].balance;
-    if (!state.schedule.players.some((p) => p.id === u)) return json({ error: "Você não está na rodada atual" }, 400);
-    if (!state.schedule.players.some((p) => p.id === dId) || dId === u) return json({ error: "Escolha um adversário válido" }, 400);
+    const joga = jogando(state);
+    if (!joga.has(u)) return json({ error: "Você não tem jogo nesta rodada" }, 400);
+    if (!joga.has(dId) || dId === u) return json({ error: "Escolha um adversário que tenha jogo nesta rodada" }, 400);
     if (!Number.isInteger(v) || v <= 0) return json({ error: "Valor inválido" }, 400);
     if (bal < 0) return json({ error: "Saldo negativo: você não pode desafiar até zerar" }, 400);
     if (v > bal) return json({ error: "Saldo insuficiente" }, 400);
