@@ -1,5 +1,6 @@
 import { simulateMatch } from "../functions/engine.js";
 import { SEED, PLAYOFF_SPOTS, BYE_SPOTS, TOTAL_SEASON_WEEKS, MEDALHAS } from "../functions/data.js";
+import { nflDe } from "./utils.js";
 
 function standingsRows(state) {
   const rows = Object.fromEntries(
@@ -8,7 +9,9 @@ function standingsRows(state) {
       return [p.id, { id: p.id, name: p.name, team: p.team, w: s.w, l: s.l, pf: s.pf, pa: s.pa, ajustado: false }];
     })
   );
-  for (const weekRes of Object.values(state.results)) {
+  for (const [week, weekRes] of Object.entries(state.results)) {
+    // Playoff (depois da W14) não conta na tabela da temporada regular
+    if (state.nfl && nflDe(state, week) > TOTAL_SEASON_WEEKS) continue;
     for (const r of Object.values(weekRes)) {
       const A = rows[r.aId];
       const B = rows[r.bId];

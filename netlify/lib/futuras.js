@@ -9,7 +9,8 @@ const SIMS = 20000;
 // Probabilidades pela força da temporada (pontos ÷ jogos), recorde atual e confrontos restantes.
 // rows: tabela atual [{id, w, l, pf}]; semanas: lista de semanas restantes, cada uma uma lista de pares [a, b] ou null (sorteio)
 // Mata-mata: 6 times, 1º e 2º de bye. W15: 3×6 e 4×5. W16: 1 × vencedor 4/5 e 2 × vencedor 3/6. W17: final.
-export function calcFuturas(rows, semanas, sigma) {
+// conhecido(rodada, a, b): id do vencedor se o jogo do mata-mata já tem placar, senão null (rodada 1 = W15, 2 = W16, 3 = W17)
+export function calcFuturas(rows, semanas, sigma, conhecido = () => null) {
   const n = rows.length;
   const ids = rows.map((r) => r.id);
   const idx = Object.fromEntries(ids.map((id, i) => [id, i]));
@@ -46,11 +47,15 @@ export function calcFuturas(rows, semanas, sigma) {
     const ord = ids.map((_, i) => i).sort((x, y) => w[y] - w[x] || pf[y] - pf[x]);
     for (let k = 0; k < PLAYOFF_SPOTS; k++) playoff[ord[k]]++;
     lanterna[ord[n - 1]]++;
-    const jogo = (a, b) => (pontos(a) > pontos(b) ? a : b);
+    const jogo = (rodada, a, b) => {
+      const v = conhecido(rodada, ids[a], ids[b]);
+      if (v) return idx[v];
+      return pontos(a) > pontos(b) ? a : b;
+    };
     const s1 = ord[0], s2 = ord[1], s3 = ord[2], s4 = ord[3], s5 = ord[4], s6 = ord[5];
-    const v36 = jogo(s3, s6);
-    const v45 = jogo(s4, s5);
-    campeao[jogo(jogo(s1, v45), jogo(s2, v36))]++;
+    const v36 = jogo(1, s3, s6);
+    const v45 = jogo(1, s4, s5);
+    campeao[jogo(3, jogo(2, s1, v45), jogo(2, s2, v36))]++;
   }
   const out = {};
   ids.forEach((id, i) => {
