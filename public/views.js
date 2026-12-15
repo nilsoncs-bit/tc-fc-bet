@@ -33,8 +33,10 @@ function mercados() {
   <div class="topo-mercados">
     <span class="chip-status ${state.frozen ? "fechado" : "aberto"}">${state.frozen ? "Congeladas" : "Apostas abertas"}</span>
     <span class="muted"> · ${state.semana}</span>
+    ${state.playoff?.ativo ? '<span class="chip-playoff">🏆 PLAYOFFS</span>' : ""}
   </div>
   ${aviso}
+  ${folgaAviso()}
   ${ativos.length ? `<h2 class="section">Duelos ativos</h2>${ativos.map(duelCard).join("")}` : ""}
   <h2 class="section">Vencedor</h2>
   <section class="card"><div class="grid">
@@ -59,9 +61,42 @@ function mercados() {
       <button class="odd ${isSel(f.id, "tot", "U", t)}" data-pick="${f.id}" data-market="tot" data-side="U" data-team="${t}" ${bloqueadoExtras(f)}><span>${nome}<br><small class="muted">menos de ${linha}</small></span><em>${odd(tt.under)}</em></button>`;
     }).join("")).join("")}
   </div></section>
-  ${rodadaSecao("mb")}
-  ${rodadaSecao("mp")}
+  ${state.rodadaDesligada ? "" : rodadaSecao("mb") + rodadaSecao("mp")}
   ${duelosSecao()}`;
+}
+
+// Playoffs: quem não joga aparece como folga
+function folgaAviso() {
+  const ids = state.playoff?.folga ?? [];
+  if (!state.playoff?.ativo) return "";
+  if (!state.fixtures.length) return `<p class="aviso">Sem jogos nesta rodada.</p>`;
+  if (!ids.length) return "";
+  return `<p class="muted folga-linha">De folga: ${ids.map((id) => { const p = timeDe(id); return p ? `${p.emote} ${p.team}` : id; }).join(" · ")}</p>`;
+}
+
+// Chave do mata-mata (6 times, 1º e 2º de folga na primeira rodada)
+function chaveView() {
+  const ch = state.playoff?.chave;
+  if (!ch) return "";
+  const seed = Object.fromEntries(ch.seeds.map((id, i) => [id, i + 1]));
+  const nomes = ["", "W" + 15, "W" + 16, "Final · W17"];
+  const lado = (id, v) => {
+    if (!id) return `<div class="ch-time vazio">a definir</div>`;
+    const p = timeDe(id);
+    const cls = v ? (v === id ? "venceu" : "caiu") : "";
+    return `<div class="ch-time ${cls}"><small>${seed[id]}º</small> ${p?.emote ?? ""} ${p?.team ?? id}</div>`;
+  };
+  const rodada = (r) => `
+    <div class="ch-rodada"><div class="ch-titulo">${r === 1 ? "W15 · 1º e 2º de folga" : nomes[r]}</div>
+      ${ch.jogos.filter((j) => j.rodada === r).map((j) => `<div class="ch-jogo">${lado(j.a, j.v)}${lado(j.b, j.v)}</div>`).join("")}
+    </div>`;
+  const campeao = ch.jogos[4].v;
+  return `
+  <h2 class="section">Chave dos playoffs</h2>
+  <section class="card pad chave">
+    ${rodada(1)}${rodada(2)}${rodada(3)}
+    ${campeao ? `<div class="ch-campeao">🏆 ${timeDe(campeao)?.emote ?? ""} ${timeDe(campeao)?.team ?? campeao}</div>` : ""}
+  </section>`;
 }
 
 // Melhor (mb) e Odireston (mp) da rodada: só aposta simples, uma de cada por semana
@@ -149,10 +184,21 @@ function slipView() {
 function statusBadge(h) {
   if (h.status === "open") return `<span class="badge open">EM ABERTO</span>`;
   if (h.status === "cancelled") return `<span class="badge open">CANCELADA</span>`;
+  if (h.status === "cashout") return `<span class="badge saida">CANCELADA</span>`;
   return h.status === "won" ? `<span class="badge won">GANHOU</span>` : `<span class="badge lost">PERDEU</span>`;
 }
 
-function betCard(h) {
+// Cancelar aposta (Futuras): stake × (odd da aposta ÷ odd atual) × 0,95, nunca acima do retorno cheio
+function cashoutDe(h) {
+  if (h.status !== "open" || !FUTURAS.includes(h.market)) return null;
+  const m = state.futuras?.mercados?.[h.market];
+  if (!m || m.fechado) return null;
+  const t = m.times.find((x) => x.id === h.target);
+  if (!t || !t.odd) return null;
+  return Math.max(0, Math.min(Math.floor(h.stake * h.odd), Math.floor(((h.stake * h.odd) / t.odd) * 0.95)));
+}
+
+function betCard(h, idx) {
   const isMulti = h.type === "multi";
   const title = isMulti ? `Múltipla de ${h.legs.length}` : "Aposta simples";
   const legs = isMulti ? h.legs : [h];
@@ -168,6 +214,7 @@ function betCard(h) {
   if (h.status === "open") money = `Retorno possível: <b>${Math.floor(h.stake * h.odd)} GC</b>`;
   else if (h.status === "won") money = `Recebeu: <b>${h.payout} GC</b>`;
   else if (h.status === "cancelled") money = `Cancelada: <b>${h.stake} GC</b> devolvidos`;
+  else if (h.status === "cashout") money = `Aposta cancelada: recebeu <b>${h.payout} GC</b>`;
   else money = `Perdeu: <b>${h.stake} GC</b>`;
   return `
   <section class="card bet">
@@ -175,15 +222,19 @@ function betCard(h) {
     ${rows}
     <div class="row"><span>Apostado: <b>${h.stake} GC</b> · Odd total <b>${odd(h.odd)}</b></span></div>
     <div class="row"><span>${money}</span></div>
+    ${(() => {
+      const v = idx != null && !convidado() ? cashoutDe(h) : null;
+      return v == null ? "" : `<button class="btn btn-largo btn-cashout" data-cashout="${idx}" data-valor="${v}">CANCELAR APOSTA · RECEBER ${v} GC</button>`;
+    })()}
   </section>`;
 }
 
 function apostas() {
   const u = me();
   if (!u) return loginView();
-  const bets = u.history.slice().reverse().filter((h) => h.type === "bet" || h.type === "multi");
+  const bets = u.history.map((h, i) => ({ ...h, _i: i })).reverse().filter((h) => h.type === "bet" || h.type === "multi");
   const abertas = bets.filter((h) => h.status === "open");
-  const settled = bets.filter((h) => h.status === "won" || h.status === "lost");
+  const settled = bets.filter((h) => h.status === "won" || h.status === "lost" || h.status === "cashout");
   const staked = settled.reduce((s, h) => s + h.stake, 0);
   const paid = settled.reduce((s, h) => s + (h.payout ?? 0), 0);
   const wins = settled.filter((h) => h.status === "won").length;
@@ -211,7 +262,7 @@ function apostas() {
   </section>
   <div class="chips">${chips}</div>
   ${duelosEncerrados()}
-  ${filtradas.length ? filtradas.map(betCard).join("") : `<section class="card pad muted">Nenhuma aposta aqui ainda.</section>`}
+  ${filtradas.length ? filtradas.map((h) => betCard(h, h._i)).join("") : `<section class="card pad muted">Nenhuma aposta aqui ainda.</section>`}
   <h2 class="section">Bônus semanal</h2>
   <section class="card pad">
     ${bonus.length ? bonus.map((s) => `<div class="row"><span>${rotulo(s.weekId)}</span><b>+${s.amount} GC</b></div>`).join("") : `<span class="muted">Nenhum bônus ainda.</span>`}
@@ -302,7 +353,9 @@ function tabela() {
     </tr>`;
   }).join("");
   return `
-  <h2 class="section">Tabela</h2>
+  ${state.playoff?.ativo ? chaveView() : ""}
+  <h2 class="section">Tabela${state.playoff?.ativo ? " da temporada regular" : ""}</h2>
+  ${state.playoff?.ativo ? '<p class="muted">Os jogos dos playoffs não mudam a tabela.</p>' : ""}
   <section class="card" style="overflow-x:auto">
     <table class="tabela-classif">
       <tr><th>#</th><th>Time</th><th class="num">V-D</th><th class="num">PF</th><th class="num">PA</th><th class="num">Playoff</th><th class="num">Bye</th><th class="num">Último</th></tr>
@@ -346,6 +399,8 @@ function regras() {
     Melhor e Odireston da rodada: aposte em quem fará a maior ou a menor pontuação entre todos os times. Uma aposta em cada por semana, só simples, e vale apostar em você mesmo. Margem: ${pc(c.margemRodada)}, odd máxima ${odd(c.tetoRodada)}. Em caso de empate, todos os empatados contam como vencedores.<br>
     O admin pode congelar um jogo inteiro, ou fechar só o handicap e o total de um jogo, deixando o vencedor aberto.<br>
     Futuras: campeão, playoff (sim ou não) e lanterna. Odds pela média de pontos da temporada, recorde atual e confrontos restantes, recalculadas a cada semana. Margem: ${pc(c.margemFuturas)}, odd máxima ${odd(c.tetoFuturas)}. A odd fica travada na aposta. Playoff e lanterna pagam ao fim da W14, campeão depois da final.<br>
+    Cancelar aposta (Futuras): enquanto o mercado está aberto, dá para encerrar a aposta antes do fim e receber na hora: valor apostado × (odd da aposta ÷ odd atual) × 0,95, nunca acima do retorno cheio.<br>
+    Playoffs (depois da W14): 6 times, 1º e 2º de folga na W15. Quem não joga aparece como folga, os jogos não contam na tabela, e 1x1, melhor e Odireston só valem entre quem tem jogo. O campeão é pago depois da final.<br>
     Múltipla: escolha 2 ou mais seleções, uma por confronto (melhor e Odireston da rodada não entram). A odd total é a multiplicação das odds. Se uma perna perder, a múltipla perde.<br>
     Quando o admin lança o placar final, as apostas são liquidadas.<br>
     Em caso de empate no placar, o lado A vence.<br>
@@ -360,6 +415,7 @@ function mais() {
   <h2 class="section">Mais</h2>
   <section class="card">
     <button class="item" data-tab="regras"><b>Regras</b><span>Como funcionam as apostas</span></button>
+    <button class="item" data-tab="historia"><b>League History</b><span>Todas as semanas e confronto direto</span></button>
     <button class="item" data-tab="estatisticas"><b>Estatísticas</b><span>Apostas, decepções e quem aposta em quem</span></button>
     <button class="item" data-novidades><b>Novidades</b><span>O que mudou no app</span></button>
     <button class="item" data-theme-toggle><b>Modo ${claro ? "escuro" : "claro"}</b><span>Troca a aparência do app</span></button>
@@ -449,7 +505,8 @@ function duelosSecao() {
   const enviados = state.duels.filter((d) => d.desafiante === u && (d.status === "pendente" || d.status === "ativo"));
   return `
   <h2 class="section">1x1</h2>
-  ${!state.frozen ? `<button class="btn" style="width:100%" data-duel-novo>NOVO DESAFIO</button>` : ""}
+  ${!state.frozen && !me()?.folga ? `<button class="btn" style="width:100%" data-duel-novo>NOVO DESAFIO</button>` : ""}
+  ${me()?.folga ? '<p class="muted">Você está de folga nesta rodada: sem 1x1.</p>' : ""}
   ${recebidos.length ? `<h3 class="sub-h">Recebidos</h3>${recebidos.map((d) => duelLinha(d,
       `<button class="btn" data-duel-accept="${d.id}">ACEITAR</button> <button class="pill" data-duel-recusar="${d.id}">RECUSAR</button>`)).join("")}` : ""}
   ${enviados.length ? `<h3 class="sub-h">Enviados</h3>${enviados.map((d) => duelLinha(d,
@@ -491,14 +548,16 @@ function sheetView() {
   if (sheet.tipo === "medalhas") return medalhasSheet(sheet.id);
   if (sheet.tipo === "novo") {
     const outros = state.players.filter((p) => p.id !== session?.user);
+    const advs = outros.filter((p) => !p.folga);
     const eu = me();
     const opcoes = outros.map((p) => `<option value="${p.id}">${p.emote} ${p.name}</option>`).join("");
+    const opcoesAdv = advs.map((p) => `<option value="${p.id}">${p.emote} ${p.name}</option>`).join("");
     const primeiro = outros[0];
     const s = eu && primeiro ? barraSugerida(eu.projection, primeiro.projection) : 50;
     return `
     <div class="modal-wrap"><div class="modal">
       <h2>Novo desafio</h2>
-      <div class="row"><span>Adversário</span><select id="dAdv">${opcoes}</select></div>
+      <div class="row"><span>Adversário</span><select id="dAdv">${opcoesAdv}</select></div>
       <div class="row"><span>Valor (GC)</span><input id="dVal" type="number" min="1" step="1" value="50"></div>
       <div class="row"><span>Modalidade</span><select id="dMod"><option value="odd2">Odd 2,00</option><option value="barra">Com mediador</option></select></div>
       <div id="linhaMed" class="row" style="display:none"><span>Mediador</span><select id="dMed">${opcoes}</select></div>
@@ -580,7 +639,9 @@ function estatisticas() {
 }
 
 function splashView() {
-  return `<div class="splash"><div class="splash-cai"><div class="splash-gira"><img src="escudo.png" alt=""></div></div><p>TOP CARAIO FC</p><span class="splash-linha"></span></div>`;
+  let po = false;
+  try { po = localStorage.getItem("tcfc-playoff") === "1"; } catch {}
+  return `<div class="splash ${po ? "playoff" : ""}"><div class="splash-cai"><div class="splash-anel"></div><div class="splash-gira"><img src="escudo.png" alt=""></div></div><p>TOP CARAIO FC</p><span class="splash-linha"></span><div class="splash-po">IT'S PLAYOFF TIME!</div></div>`;
 }
 
 
@@ -804,14 +865,73 @@ function futuras() {
   }).join("");
   return `
   <h2 class="section">Futuras</h2>
-  <p class="muted">Apostas na temporada. A odd fica travada na hora da aposta e é paga no fim: playoff e lanterna ao fim da W14, campeão depois da final. Só aposta simples.</p>
+  <p class="muted">${state.playoff?.ativo
+    ? "Playoffs: só o mercado de campeão segue aberto. A odd fica travada na hora da aposta e é paga depois da final. Só aposta simples."
+    : "Apostas na temporada. A odd fica travada na hora da aposta e é paga no fim: playoff e lanterna ao fim da W14, campeão depois da final. Só aposta simples."}</p>
+  ${state.playoff?.ativo ? chaveView() : ""}
   <h2 class="section">Campeão</h2>
   ${F.campeao ? `<p class="muted">Campeão: <b>${timeDe(F.campeao)?.team ?? F.campeao}</b>.</p>` : aviso("fc")}
+  ${!F.campeao && !F.mercados.fc.fechado ? '<p class="muted">As odds mudam conforme a chave anda. Dá para cancelar a aposta na aba Apostas.</p>' : ""}
   <section class="card"><div class="grid um">${lista("fc")}</div></section>
-  <h2 class="section">Playoff</h2>
+  ${state.playoff?.ativo ? "" : `<h2 class="section">Playoff</h2>
   ${aviso("fps")}
   <section class="card pad">${playoff || '<p class="muted">Sem seleções abertas.</p>'}</section>
   <h2 class="section">Lanterna</h2>
   ${aviso("fl")}
-  <section class="card"><div class="grid um">${lista("fl")}</div></section>`;
+  <section class="card"><div class="grid um">${lista("fl")}</div></section>`}`;
+}
+
+// League History: todas as semanas e confronto direto (H2H)
+let histSemana = null;
+let h2h = { a: "", b: "" };
+
+function historia() {
+  const sem = state.historia ?? [];
+  const comJogos = sem.filter((s) => s.jogos.length);
+  if (histSemana == null) histSemana = (comJogos[comJogos.length - 1] ?? sem[sem.length - 1])?.nfl ?? 1;
+  const atual = sem.find((s) => s.nfl === histSemana);
+  const chips = sem.map((s) =>
+    `<button class="chip ${s.nfl === histSemana ? "on" : ""} ${s.jogos.length ? "" : "vazia"}" data-hist-semana="${s.nfl}">W${s.nfl}${s.playoff ? "🏆" : ""}</button>`).join("");
+  const nomeT = (id, t) => { const p = timeDe(id); return `${p?.emote ?? ""} ${t || p?.team || id}`; };
+  const jogos = atual?.jogos.length
+    ? atual.jogos.map((j) => {
+        const va = j.a >= j.b;
+        return `<div class="hist-jogo">
+          <div class="${va ? "venceu" : ""}"><span>${nomeT(j.aId, j.ta)}</span><b>${num1(j.a)}</b></div>
+          <div class="${va ? "" : "venceu"}"><span>${nomeT(j.bId, j.tb)}</span><b>${num1(j.b)}</b></div>
+        </div>`;
+      }).join("")
+    : '<p class="muted">Sem resultados lançados para esta semana.</p>';
+
+  // H2H
+  const times = [...new Map(sem.flatMap((s) => s.jogos.flatMap((j) => [j.aId, j.bId])).concat(state.players.map((p) => p.id)).map((id) => [id, id])).keys()]
+    .map((id) => ({ id, p: timeDe(id) }))
+    .sort((x, y) => (x.p?.team ?? x.id).localeCompare(y.p?.team ?? y.id));
+  const opc = (sel) => `<option value="">Escolha</option>` + times.map((t) => `<option value="${t.id}" ${t.id === sel ? "selected" : ""}>${t.p?.emote ?? ""} ${t.p?.team ?? t.id}</option>`).join("");
+  let resumo = "";
+  if (h2h.a && h2h.b && h2h.a !== h2h.b) {
+    const lista = [];
+    for (const s of sem) for (const j of s.jogos) {
+      if (j.aId === h2h.a && j.bId === h2h.b) lista.push({ nfl: s.nfl, po: s.playoff, pa: j.a, pb: j.b, va: j.a >= j.b });
+      else if (j.aId === h2h.b && j.bId === h2h.a) lista.push({ nfl: s.nfl, po: s.playoff, pa: j.b, pb: j.a, va: j.a < j.b });
+    }
+    const va = lista.filter((x) => x.va).length;
+    const pa = lista.reduce((t, x) => t + x.pa, 0);
+    const pb = lista.reduce((t, x) => t + x.pb, 0);
+    const A = timeDe(h2h.a), B = timeDe(h2h.b);
+    resumo = lista.length
+      ? `<div class="h2h-placar"><div><span>${A?.emote ?? ""}</span><b>${va}</b><small>${A?.team ?? h2h.a}</small></div><em>x</em><div><span>${B?.emote ?? ""}</span><b>${lista.length - va}</b><small>${B?.team ?? h2h.b}</small></div></div>
+         <div class="row"><span>Pontos no confronto</span><b>${num1(pa)} x ${num1(pb)}</b></div>
+         ${lista.map((x) => `<div class="row"><span>W${x.nfl}${x.po ? " 🏆" : ""}</span><b class="${x.va ? "pos" : "neg"}">${num1(x.pa)} x ${num1(x.pb)}</b></div>`).join("")}`
+      : '<p class="muted">Esses dois ainda não se enfrentaram nas semanas lançadas.</p>';
+  }
+  return `
+  <h2 class="section">League History</h2>
+  <div class="chips hist-chips">${chips}</div>
+  <section class="card pad">${atual?.playoff ? '<p class="muted">Playoffs · não conta na tabela</p>' : ""}${jogos}</section>
+  <h2 class="section">Confronto direto</h2>
+  <section class="card pad">
+    <div class="h2h-sel"><select id="h2hA">${opc(h2h.a)}</select><span>x</span><select id="h2hB">${opc(h2h.b)}</select></div>
+    ${resumo}
+  </section>`;
 }

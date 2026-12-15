@@ -105,6 +105,10 @@ Nome | Time | Projeção
 118.5 96.4"></textarea>
     <button class="btn btn-largo" data-settle-prev>LIQUIDAR RODADA ANTERIOR</button>`)}
 
+  ${bloco("historia", "League History: semanas antigas", historiaAdmin())}
+
+  ${bloco("trilha", "Trilha sonora", trilhaAdmin())}
+
   ${bloco("auditoria", "Auditoria", auditoriaSecao())}`;
 }
 
@@ -125,7 +129,9 @@ function rodadaCtl() {
   return `
     <button class="btn btn-largo" data-freeze>${state.frozen ? "LIBERAR TODOS OS JOGOS" : "CONGELAR TODOS OS JOGOS"}</button>
     <br><br>
-    <button class="btn btn-largo" data-fechar-rodada>${state.rodadaFechada && !state.frozen ? "REABRIR MELHOR E ODIRESTON" : state.frozen ? "MELHOR E ODIRESTON: FECHADOS (TUDO CONGELADO)" : "FECHAR MELHOR E ODIRESTON"}</button>
+    <button class="btn btn-largo" data-desligar-rodada>${state.rodadaDesligada ? "RELIGAR MELHOR DA RODADA E ODIRESTON" : "DESLIGAR MELHOR DA RODADA E ODIRESTON (PLAYOFFS)"}</button>
+    <p class="muted">${state.rodadaDesligada ? "Desligado: sem mercados, sem coroa/troféu nos nomes e sem a tela de destaque. Religue na próxima temporada." : "Desliga os mercados, a coroa e o troféu nos nomes e a tela de destaque, até você religar."}</p>
+    ${state.rodadaDesligada ? "" : `<button class="btn btn-largo" data-fechar-rodada>${state.rodadaFechada && !state.frozen ? "REABRIR MELHOR E ODIRESTON" : state.frozen ? "MELHOR E ODIRESTON: FECHADOS (TUDO CONGELADO)" : "FECHAR MELHOR E ODIRESTON"}</button>`}
     <p class="muted">JOGO congela o jogo inteiro. HC/TOT fecha só handicap e total, e o vencedor continua aberto.</p>
     ${jogos}`;
 }
@@ -322,4 +328,26 @@ function ajusteTabelaSecao() {
     <div class="row"><input id="atPF" type="number" step="0.1" placeholder="PF (+ ou -)"><input id="atPA" type="number" step="0.1" placeholder="PA (+ ou -)"></div>
     <button class="btn" data-ajuste-tabela>APLICAR AJUSTE</button>
     ${ajustados ? `<br><br><b>Ajustes ativos</b>${ajustados}` : ""}`;
+}
+
+// Semanas antigas no League History: só consulta, não mexe na tabela nem nas apostas
+function historiaAdmin() {
+  const sem = state.historia ?? [];
+  const livres = sem.filter((s) => !s.app);
+  const status = livres.map((s) => `W${s.nfl}${s.jogos.length ? " ✓" : ""}`).join(" · ");
+  return `
+    <p class="muted">Mesmo formato dos confrontos, com os <b>pontos feitos</b> no lugar da projeção. Semanas que o app já registrou entram sozinhas. Texto vazio apaga a semana.</p>
+    <div class="row"><span>Semana</span><select id="histNfl">${livres.map((s) => `<option value="${s.nfl}">W${s.nfl}${s.jogos.length ? " (lançada)" : ""}</option>`).join("")}</select></div>
+    <textarea id="histTexto" placeholder="Nilson Filho | Ananindeua Coitados | 142.3&#10;Júlio Cezar | Chicab6lls | 118.9&#10;&#10;..."></textarea>
+    <button class="btn btn-largo" data-hist-salvar>SALVAR SEMANA</button>
+    <p class="muted">Sem resultado do app: ${status || "nenhuma"}</p>`;
+}
+
+function trilhaAdmin() {
+  const t = state.trilha;
+  return `
+    <p class="muted">${t ? `Tocando para todos: <b>${t.nome}</b>.` : "Nenhuma trilha."} O MP3 toca em loop; cada um pode pausar ou tirar com o X. Máximo 4,5 MB.</p>
+    <input id="trilhaArq" type="file" accept="audio/mpeg,audio/mp3,.mp3,audio/*">
+    <button class="btn btn-largo" data-trilha-enviar>${t ? "TROCAR TRILHA" : "ENVIAR TRILHA"}</button>
+    ${t ? '<button class="pill btn-largo" data-trilha-remover>REMOVER TRILHA</button>' : ""}`;
 }

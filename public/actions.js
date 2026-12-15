@@ -31,6 +31,58 @@ document.addEventListener("click", async (e) => {
     if (el.dataset.tab) {
       tab = el.dataset.tab;
       render();
+    } else if (el.hasAttribute("data-trilha-pausa")) {
+      if (audio.paused) { trilhaPausada = false; await audio.play().catch(() => {}); }
+      else { trilhaPausada = true; audio.pause(); }
+      atualizaTrilhaBar();
+    } else if (el.hasAttribute("data-trilha-x")) {
+      try { localStorage.setItem(trilhaChave(), "1"); } catch {}
+      audio.pause();
+      render();
+    } else if (el.dataset.histSemana) {
+      histSemana = Number(el.dataset.histSemana);
+      render();
+    } else if (el.dataset.cashout) {
+      const v = Number(el.dataset.valor);
+      if (!confirm(`Cancelar esta aposta e receber ${v} GC agora?`)) return;
+      state = await post({ action: "cashout", index: Number(el.dataset.cashout), valor: v });
+      render();
+    } else if (el.hasAttribute("data-desligar-rodada")) {
+      const msg = state.rodadaDesligada
+        ? "Religar Melhor da rodada e Odireston (mercados, coroa, troféu e destaque)?"
+        : "Desligar tudo de Melhor da rodada e Odireston até você religar?";
+      if (!confirm(msg)) return;
+      state = await post({ action: "desligarRodada", password: adminPw }, false);
+      render();
+    } else if (el.hasAttribute("data-hist-salvar")) {
+      const nfl = $("#histNfl").value;
+      const text = $("#histTexto").value;
+      if (!text.trim() && !confirm(`Texto vazio apaga a W${nfl} do League History. Continuar?`)) return;
+      state = await post({ action: "historicoSemana", password: adminPw, nfl, text }, false);
+      alert(text.trim() ? `W${nfl} salva no League History.` : `W${nfl} apagada.`);
+      render();
+    } else if (el.hasAttribute("data-trilha-enviar")) {
+      const f = $("#trilhaArq").files[0];
+      if (!f) return alert("Escolha um arquivo MP3.");
+      if (f.size > 4.5 * 1024 * 1024) return alert("Arquivo grande demais (máximo 4,5 MB).");
+      el.disabled = true;
+      el.textContent = "ENVIANDO...";
+      const r = await fetch(`${API}?action=trilha`, {
+        method: "POST",
+        headers: { "Content-Type": f.type || "audio/mpeg", "x-admin-password": adminPw, "x-nome": encodeURIComponent(f.name) },
+        body: f,
+      });
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || "Erro ao enviar");
+      state = data;
+      trilhaPausada = false;
+      render();
+      syncTrilha();
+    } else if (el.hasAttribute("data-trilha-remover")) {
+      if (!confirm("Remover a trilha sonora para todos?")) return;
+      state = await post({ action: "trilhaRemover", password: adminPw }, false);
+      syncTrilha();
+      render();
     } else if (el.hasAttribute("data-convidado")) {
       entrarConvidado();
     } else if (el.hasAttribute("data-login")) {
@@ -338,6 +390,11 @@ document.addEventListener("change", (e) => {
     if (med) med.style.display = barra ? "" : "none";
     if (bar) bar.style.display = barra ? "" : "none";
   }
+  if (t.id === "h2hA" || t.id === "h2hB") {
+    h2h[t.id === "h2hA" ? "a" : "b"] = t.value;
+    render();
+    return;
+  }
   if (t.id === "dAdv") {
     const eu = me();
     const adv = state.players.find((p) => p.id === t.value);
@@ -365,5 +422,7 @@ initTheme();
 const camadaSplash = document.createElement("div");
 camadaSplash.innerHTML = splashView();
 document.body.appendChild(camadaSplash);
-setTimeout(() => { splash = false; camadaSplash.remove(); }, 3400);
+let splashPo = false;
+try { splashPo = localStorage.getItem("tcfc-playoff") === "1"; } catch {}
+setTimeout(() => { splash = false; camadaSplash.remove(); }, splashPo ? 4200 : 3400);
 load();

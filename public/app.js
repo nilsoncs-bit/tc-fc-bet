@@ -47,6 +47,8 @@ function initTheme() {
 async function load() {
   if (state && (document.hidden || tab === "admin")) return;
   state = await (await fetch(API)).json();
+  marcaPlayoff();
+  syncTrilha();
   if (primeiraCarga) {
     primeiraCarga = false;
     if (localStorage.getItem("tcfc-novidades-visto") !== NOVIDADES.versao) modalNov = { pagina: 0 };
@@ -77,6 +79,7 @@ async function login(user, pin) {
   state = data;
   tab = "mercados";
   render();
+  syncTrilha();
 }
 
 function entrarConvidado() {
@@ -100,8 +103,56 @@ function header() {
   <header class="top">
     <div class="brand"><img src="escudo.png" alt="" class="logo-sm">TOP CARAIO FC</div>
     ${cur ? `<div class="userbox">${cur.emote} ${cur.name}${simbolo(cur.id)}<b>🪙 ${cur.balance}</b></div>` : convidado() ? `<div class="userbox">Convidado</div>` : ""}
-  </header>`;
+  </header>
+  ${trilhaBar()}`;
 }
+
+// Abertura dos playoffs: guarda no aparelho para a próxima abertura já vir com o anel
+function marcaPlayoff() {
+  const po = !!state?.playoff?.ativo;
+  try { localStorage.setItem("tcfc-playoff", po ? "1" : "0"); } catch {}
+  const sp = document.querySelector(".splash");
+  if (sp && po) sp.classList.add("playoff");
+}
+
+// Trilha sonora: toca em loop para todos. Pausar vale para esta visita; o X some com ela até o admin trocar a música.
+const audio = new Audio();
+audio.loop = true;
+audio.preload = "auto";
+let trilhaPausada = false;
+const trilhaChave = () => `tcfc-trilha-off-${state?.trilha?.versao}`;
+function trilhaRemovida() {
+  try { return localStorage.getItem(trilhaChave()) === "1"; } catch { return false; }
+}
+function syncTrilha() {
+  const t = state?.trilha;
+  if (!t || trilhaRemovida()) {
+    if (!audio.paused) audio.pause();
+    return;
+  }
+  if (audio.dataset.v !== t.versao) {
+    audio.src = `${API}?trilha=${t.versao}`;
+    audio.dataset.v = t.versao;
+  }
+  if (!trilhaPausada && audio.paused) audio.play().catch(() => {});
+  atualizaTrilhaBar();
+}
+function trilhaBar() {
+  const t = state?.trilha;
+  if (!t || trilhaRemovida()) return "";
+  return `<div class="trilha-bar"><span class="trilha-nome">🎵 ${t.nome}</span><button class="trilha-btn" data-trilha-pausa aria-label="Tocar ou pausar">${audio.paused ? "▶" : "⏸"}</button><button class="trilha-btn" data-trilha-x aria-label="Remover trilha">✕</button></div>`;
+}
+function atualizaTrilhaBar() {
+  const b = document.querySelector("[data-trilha-pausa]");
+  if (b) b.textContent = audio.paused ? "▶" : "⏸";
+}
+audio.addEventListener("play", atualizaTrilhaBar);
+audio.addEventListener("pause", atualizaTrilhaBar);
+// O navegador só deixa tocar som depois do primeiro toque na tela
+document.addEventListener("pointerdown", (e) => {
+  if (e.target.closest?.(".trilha-bar")) return;
+  if (!trilhaPausada) syncTrilha();
+}, { capture: true });
 
 const TABS = [
   ["mercados", "🏟️", "Mercados"],
@@ -113,7 +164,7 @@ const TABS = [
 ];
 
 function tabbar() {
-  const ativa = (k) => tab === k || (k === "mais" && (tab === "regras" || tab === "admin" || tab === "estatisticas"));
+  const ativa = (k) => tab === k || (k === "mais" && (tab === "regras" || tab === "admin" || tab === "estatisticas" || tab === "historia"));
   return `
   <nav class="tabbar">
     ${TABS.map(([k, i, l]) => `<button class="tab ${ativa(k) ? "on" : ""}" data-tab="${k}"><span>${i}</span><small>${l}</small></button>`).join("")}
@@ -128,6 +179,7 @@ function render() {
   else if (tab === "mais") body = mais();
   else if (tab === "regras") body = regras();
   else if (tab === "futuras") body = futuras();
+  else if (tab === "historia") body = historia();
   else if (!session && (tab === "mercados" || tab === "apostas")) body = loginView();
   else if (convidado() && tab === "apostas") body = convidadoApostas();
   else if (convidado() && tab === "admin") body = mais();
@@ -141,6 +193,7 @@ function render() {
     (modalNov ? novidadesView() : "") +
     (sheet ? sheetView() : "") +
     (destaquePendente() && !modalNov ? destaqueView(destaquePendente()) : "");
+  if (tab === "historia") document.querySelector(".hist-chips .chip.on")?.scrollIntoView({ inline: "center", block: "nearest" });
 }
 
 let toqueX = null;
